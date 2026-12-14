@@ -40,20 +40,65 @@ def test_auto_routes_request_categories(prompt, expected_model):
 
 
 @pytest.mark.parametrize(
-    "preference",
+    ("preference", "expected_model"),
     [
-        ModelPreference.GPT_OSS_20B,
-        ModelPreference.GPT_OSS_120B,
+        (ModelPreference.GPT_OSS_20B, ModelPreference.GPT_OSS_20B),
+        (ModelPreference.GPT_OSS_120B, ModelPreference.GPT_OSS_120B),
+        (ModelPreference.QWEN_VISION, ModelPreference.QWEN_VISION),
     ],
 )
-def test_manual_model_selection_overrides_auto(preference):
+def test_manual_model_selection_overrides_auto(preference, expected_model):
     selected = route_model(
         "Analyze this complex architecture.",
         preference,
     )
 
-    assert selected.model_id is preference
+    assert selected.model_id is expected_model
     assert selected.reason == "manual model selection"
+
+
+@pytest.mark.parametrize(
+    ("preference", "expected_model"),
+    [
+        (ModelPreference.FAST, ModelPreference.GPT_OSS_20B),
+        (ModelPreference.STANDARD, ModelPreference.GPT_OSS_20B),
+        (ModelPreference.ADVANCED, ModelPreference.GPT_OSS_120B),
+    ],
+)
+def test_modes_select_their_documented_model(preference, expected_model):
+    assert route_model("Explain a data structure.", preference).model_id is (
+        expected_model
+    )
+
+
+def test_modes_do_not_silently_change_for_image_capability():
+    selected = route_model(
+        "Describe the attached diagram.",
+        ModelPreference.ADVANCED,
+        has_images=True,
+    )
+
+    assert selected.model_id is ModelPreference.QWEN_VISION
+    assert "image" in selected.reason
+
+
+def test_manual_text_model_rejects_an_image_request():
+    with pytest.raises(ValueError, match="does not support image input"):
+        route_model(
+            "Describe the attached diagram.",
+            ModelPreference.GPT_OSS_20B,
+            has_images=True,
+        )
+
+
+def test_fast_mode_suggests_advanced_without_switching():
+    selected = route_model(
+        "Analyze this complex architecture.",
+        ModelPreference.FAST,
+    )
+
+    assert selected.model_id is ModelPreference.GPT_OSS_20B
+    assert selected.suggested_model is ModelPreference.GPT_OSS_120B
 
 
 def test_multi_operation_requests_use_large_model_when_tools_are_available():

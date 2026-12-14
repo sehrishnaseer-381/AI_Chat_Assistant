@@ -1,5 +1,6 @@
 
 import asyncio
+import io
 import json
 import logging
 import re
@@ -13,17 +14,28 @@ from sqlalchemy.orm import Session
 from starlette.datastructures import UploadFile
 
 from app.api.deps import get_current_user
+from app.core.config import get_settings
 from app.db.session import get_db
 from app.models import Conversation, Message, User
 from app.schemas.chat import ChatRequest, ChatResponse, ModelSelectionRequest
 from app.schemas.message import MessageRead
 from app.schemas.model import ModelPreference
 from app.services.ai_service import (
+    ModelInvocationOptions,
     generate_reply,
     stream_reply,
     synchronize_graph_history,
 )
+from app.services.model_router import model_catalog
+from app.services.document_service import (
+    MAX_DOCUMENT_COUNT,
+    MAX_DOCUMENT_SIZE_BYTES,
+    MAX_TOTAL_DOCUMENT_SIZE_BYTES,
+    ingest_documents,
+    retrieve_document_context_async,
+)
 from app.services.vision_service import (
+    MAX_IMAGE_COUNT,
     MAX_TOTAL_IMAGE_SIZE_BYTES,
     validate_image_uploads,
 )
@@ -32,7 +44,11 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["Chat"])
 
-MAX_CHAT_REQUEST_BYTES = MAX_TOTAL_IMAGE_SIZE_BYTES + 128 * 1024
+MAX_CHAT_REQUEST_BYTES = (
+    MAX_TOTAL_IMAGE_SIZE_BYTES
+    + MAX_TOTAL_DOCUMENT_SIZE_BYTES
+    + 128 * 1024
+)
 CHAT_REQUEST_OPENAPI = {
     "requestBody": {
         "required": True,
@@ -49,13 +65,24 @@ CHAT_REQUEST_OPENAPI = {
                             "type": "string",
                             "enum": [
                                 "auto",
+                                "fast",
+                                "standard",
+                                "advanced",
                                 "openai/gpt-oss-20b",
                                 "openai/gpt-oss-120b",
+                                "qwen_vision",
                             ],
                         },
+                        "automatic_model_switching": {"type": "boolean"},
                         "images": {
                             "type": "array",
-                            "maxItems": 3,
+                            "maxItems": MAX_IMAGE_COUNT,
+                            "items": {"type": "string", "format": "binary"},
+                        },
+                        "documents": {
+                            "type": "array",
+                            "maxItems": MAX_DOCUMENT_COUNT,
+                            "x-max-file-size-bytes": MAX_DOCUMENT_SIZE_BYTES,
                             "items": {"type": "string", "format": "binary"},
                         },
                     },
@@ -86,10 +113,12 @@ def generate_conversation_title(message: str) -> str:
 
 async def parse_chat_request(request: Request) -> tuple[
     ChatRequest,
-    list[dict[str, str]],
+    list[dict[str, object]],
+    list[UploadFile],
 ]:
     content_type = request.headers.get("content-type", "").lower()
-    attachments: list[dict[str, str]] = []
+    attachments: list[dict[str, object]] = []
+    document_uploads: list[UploadFile] = []
 
     try:
         if content_type.startswith("application/json"):
@@ -104,13 +133,26 @@ async def parse_chat_request(request: Request) -> tuple[
                 )
 
             async with request.form(
-                max_files=3,
-                max_fields=2,
+                max_files=MAX_IMAGE_COUNT + MAX_DOCUMENT_COUNT,
+                max_fields=3,
                 max_part_size=64 * 1024,
             ) as form:
                 raw_content = form.get("content", "")
                 raw_preference = form.get("model_preference", "auto")
+                raw_automatic_switching = form.get(
+                    "automatic_model_switching",
+                    "true",
+                )
                 uploads = form.getlist("images")
+                raw_document_uploads = form.getlist("documents")
+                if len(raw_document_uploads) > MAX_DOCUMENT_COUNT:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            f"Attach no more than {MAX_DOCUMENT_COUNT} "
+                            "documents."
+                        ),
+                    )
                 if not isinstance(raw_content, str) or not isinstance(
                     raw_preference, str
                 ):
@@ -118,19 +160,69 @@ async def parse_chat_request(request: Request) -> tuple[
                         status_code=422,
                         detail="The chat request fields are invalid.",
                     )
-                if not all(isinstance(item, UploadFile) for item in uploads):
+                if isinstance(raw_automatic_switching, str):
+                    if raw_automatic_switching.lower() not in {"true", "false"}:
+                        raise HTTPException(
+                            status_code=422,
+                            detail=(
+                                "Automatic model switching must be true or false."
+                            ),
+                        )
+                    automatic_model_switching = (
+                        raw_automatic_switching.lower() == "true"
+                    )
+                elif isinstance(raw_automatic_switching, bool):
+                    automatic_model_switching = raw_automatic_switching
+                else:
                     raise HTTPException(
                         status_code=422,
-                        detail="Image attachments must be uploaded as files.",
+                        detail="The chat request fields are invalid.",
+                    )
+                if not all(
+                    isinstance(item, UploadFile)
+                    for item in [*uploads, *raw_document_uploads]
+                ):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Attachments must be uploaded as files.",
                     )
                 attachments = await validate_image_uploads(uploads)
+                total_document_size = 0
+                for upload in raw_document_uploads:
+                    data = await upload.read(MAX_DOCUMENT_SIZE_BYTES + 1)
+                    if len(data) > MAX_DOCUMENT_SIZE_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail="Each document must be 10 MB or smaller.",
+                        )
+                    total_document_size += len(data)
+                    if total_document_size > MAX_TOTAL_DOCUMENT_SIZE_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=(
+                                "The combined document size cannot exceed "
+                                "25 MB."
+                            ),
+                        )
+                    document_uploads.append(
+                        UploadFile(
+                            file=io.BytesIO(data),
+                            filename=upload.filename,
+                            headers=upload.headers,
+                        )
+                    )
 
-            if not raw_content.strip() and attachments:
-                raw_content = "Please describe the attached image(s)."
+            if not raw_content.strip() and (attachments or document_uploads):
+                raw_content = (
+                    "Please describe the attached image(s)."
+                    if attachments
+                    else "Please summarize the attached document(s)."
+                )
             payload = ChatRequest.model_validate(
                 {
                     "content": raw_content,
                     "model_preference": raw_preference,
+                    "automatic_model_switching": automatic_model_switching,
                 }
             )
         else:
@@ -154,7 +246,37 @@ async def parse_chat_request(request: Request) -> tuple[
             status_code=422,
             detail="The chat request must be a JSON object.",
         )
-    return payload, attachments
+    return payload, attachments, document_uploads
+
+
+async def store_document_uploads(
+    db: Session,
+    user_id: int,
+    conversation_id: int,
+    uploads: list[UploadFile],
+) -> list[dict[str, object]]:
+    return await ingest_documents(db, user_id, conversation_id, uploads)
+
+
+async def retrieve_context_for_message(
+    db: Session,
+    user_id: int,
+    conversation_id: int,
+    prompt: str,
+    has_new_documents: bool,
+) -> str:
+    return await retrieve_document_context_async(
+        db,
+        user_id,
+        conversation_id,
+        prompt,
+        has_new_documents,
+    )
+
+
+@router.get("/models")
+def get_available_models() -> list[dict[str, object]]:
+    return model_catalog(get_settings())
 
 
 def graph_history_message(message: Message) -> dict[str, object]:
@@ -225,6 +347,21 @@ def _parse_stream_chunk(
     if event_type == "reset":
         return "reset", {}, None
 
+    if event_type == "routing":
+        model = chunk.get("model")
+        reason = chunk.get("reason")
+        suggested_model = chunk.get("suggested_model")
+        if not isinstance(model, str) or not isinstance(reason, str):
+            raise TypeError("The AI stream returned malformed routing metadata.")
+        payload: dict[str, object] = {"model": model, "reason": reason}
+        if suggested_model is not None:
+            if not isinstance(suggested_model, str):
+                raise TypeError(
+                    "The AI stream returned malformed model suggestions."
+                )
+            payload["suggested_model"] = suggested_model
+        return "routing", payload, None
+
     raise ValueError("The AI stream returned an unknown event.")
 
 
@@ -235,6 +372,9 @@ def stream_response_for_message(
     user_message: Message,
     history: list[Message],
     model_preference: ModelPreference = "auto",
+    automatic_model_switching: bool = True,
+    user_id: int | None = None,
+    has_new_documents: bool = False,
 ) -> StreamingResponse:
     graph = request.app.state.graph
     persisted_history = [graph_history_message(item) for item in history]
@@ -264,14 +404,30 @@ def stream_response_for_message(
                 {"user_message": user_message_data},
             )
 
+            document_context = ""
+            if user_id is not None:
+                document_context = await retrieve_context_for_message(
+                    db,
+                    user_id,
+                    conversation_id,
+                    user_message.content,
+                    has_new_documents,
+                )
+
             response_parts: list[str] = []
             messages = [graph_history_message(item) for item in history]
+            stream_options: ModelInvocationOptions = {}
+            if not automatic_model_switching:
+                stream_options["automatic_model_switching"] = False
+            if document_context:
+                stream_options["document_context"] = document_context
 
             async for chunk in stream_reply(
                 messages=messages,
                 graph=graph,
                 conversation_id=conversation_id,
                 model_preference=model_preference,
+                **stream_options,
             ):
                 if await request.is_disconnected():
                     raise asyncio.CancelledError()
@@ -377,7 +533,14 @@ async def chat_with_ai(
             detail="Conversation not found.",
         )
 
-    payload, attachments = await parse_chat_request(request)
+    payload, attachments, document_uploads = await parse_chat_request(request)
+    document_attachments = await store_document_uploads(
+        db,
+        current_user.id,
+        conversation_id,
+        document_uploads,
+    )
+    attachments.extend(document_attachments)
 
     # Generate a title only for a new conversation.
     if conversation.title == "New chat":
@@ -433,11 +596,24 @@ async def chat_with_ai(
 
     # Ask Groq/LangGraph to generate the response.
     try:
+        document_context = await retrieve_context_for_message(
+            db,
+            current_user.id,
+            conversation_id,
+            payload.content,
+            bool(document_uploads),
+        )
+        generation_options: ModelInvocationOptions = {}
+        if not payload.automatic_model_switching:
+            generation_options["automatic_model_switching"] = False
+        if document_context:
+            generation_options["document_context"] = document_context
         reply = await generate_reply(
             messages=messages,
             graph=request.app.state.graph,
             conversation_id=conversation_id,
             model_preference=payload.model_preference,
+            **generation_options,
         )
     except Exception as exc:
         logger.exception("AI response generation failed")
@@ -488,7 +664,15 @@ async def chat_with_ai_stream(
             detail="Conversation not found.",
         )
 
-    payload, attachments = await parse_chat_request(request)
+    payload, attachments, document_uploads = await parse_chat_request(request)
+    attachments.extend(
+        await store_document_uploads(
+            db,
+            current_user.id,
+            conversation_id,
+            document_uploads,
+        )
+    )
 
     if conversation.title == "New chat":
         existing_user_message = db.scalar(
@@ -529,6 +713,9 @@ async def chat_with_ai_stream(
         user_message,
         history,
         payload.model_preference,
+        payload.automatic_model_switching,
+        current_user.id,
+        bool(document_uploads),
     )
 
 
@@ -580,4 +767,11 @@ async def retry_chat_with_ai_stream(
         history[-1],
         history,
         (payload or ModelSelectionRequest()).model_preference,
+        (payload or ModelSelectionRequest()).automatic_model_switching,
+        current_user.id,
+        any(
+            isinstance(attachment, dict)
+            and attachment.get("kind") == "document"
+            for attachment in history[-1].attachments
+        ),
     )

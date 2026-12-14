@@ -51,13 +51,26 @@ export interface ChatMessage {
   conversation_id: number
   role: 'user' | 'assistant'
   content: string
-  attachments?: {
-    filename: string
-    content_type: string
-    data_url: string
-  }[]
+  attachments?: ChatAttachment[]
   created_at: string
 }
+
+export interface ImageChatAttachment {
+  filename: string
+  content_type: string
+  data_url: string
+}
+
+export interface DocumentChatAttachment {
+  kind: 'document'
+  document_id: number
+  filename: string
+  content_type: string
+  size: number
+  status: 'processing' | 'ready' | 'failed'
+}
+
+export type ChatAttachment = ImageChatAttachment | DocumentChatAttachment
 
 export interface ChatResponse {
   user_message: ChatMessage
@@ -66,8 +79,32 @@ export interface ChatResponse {
 
 export type ModelPreference =
   | 'auto'
+  | 'fast'
+  | 'standard'
+  | 'advanced'
   | 'openai/gpt-oss-20b'
   | 'openai/gpt-oss-120b'
+  | 'qwen_vision'
+
+export interface ModelCatalogEntry {
+  id: ModelPreference
+  model_id: string
+  provider: string
+  name: string
+  description: string
+  capabilities: string[]
+  modalities: string[]
+  context_window: number | null
+  speed: string
+  free_tier: boolean
+  available: boolean
+  availability: string
+}
+
+export async function getAvailableModels() {
+  const response = await api.get<ModelCatalogEntry[]>('/models')
+  return response.data
+}
 
 export async function login(email: string, password: string) {
   const response = await api.post<TokenResponse>('/auth/login', {
@@ -154,15 +191,29 @@ export async function getConversationMessages(
   return response.data
 }
 
+export async function deleteConversationDocument(
+  conversationId: number,
+  documentId: number,
+) {
+  await api.delete(
+    `/conversations/${conversationId}/documents/${documentId}`,
+  )
+}
+
 export async function editMessage(
   conversationId: number,
   messageId: number,
   content: string,
   modelPreference: ModelPreference = 'auto',
+  automaticModelSwitching = true,
 ) {
   const response = await api.put<ChatResponse>(
     `/conversations/${conversationId}/messages/${messageId}`,
-    { content, model_preference: modelPreference },
+    {
+      content,
+      model_preference: modelPreference,
+      automatic_model_switching: automaticModelSwitching,
+    },
   )
 
   return response.data
@@ -172,10 +223,14 @@ export async function regenerateAssistantMessage(
   conversationId: number,
   messageId: number,
   modelPreference: ModelPreference = 'auto',
+  automaticModelSwitching = true,
 ) {
   const response = await api.post<ChatMessage>(
     `/conversations/${conversationId}/messages/${messageId}/regenerate`,
-    { model_preference: modelPreference },
+    {
+      model_preference: modelPreference,
+      automatic_model_switching: automaticModelSwitching,
+    },
   )
 
   return response.data
@@ -185,10 +240,15 @@ export async function sendChatMessage(
   conversationId: number,
   content: string,
   modelPreference: ModelPreference = 'auto',
+  automaticModelSwitching = true,
 ) {
   const response = await api.post<ChatResponse>(
     `/conversations/${conversationId}/chat`,
-    { content, model_preference: modelPreference },
+    {
+      content,
+      model_preference: modelPreference,
+      automatic_model_switching: automaticModelSwitching,
+    },
   )
 
   return response.data
@@ -201,6 +261,11 @@ async function consumeChatStream(
   onToken: (content: string) => void,
   signal: AbortSignal,
   onReset: () => void,
+  onRouting: (
+    model: string,
+    reason: string,
+    suggestedModel?: string,
+  ) => void = () => undefined,
 ) {
   const token = sessionStorage.getItem('access_token')
   const headers: Record<string, string> = {
@@ -268,6 +333,9 @@ async function consumeChatStream(
       assistant_message?: ChatMessage
       content?: string
       detail?: string
+      model?: string
+      reason?: string
+      suggested_model?: string
     } = JSON.parse(data)
 
     if (parsed.type === 'user' && parsed.user_message) {
@@ -277,6 +345,12 @@ async function consumeChatStream(
       onToken(parsed.content)
     } else if (parsed.type === 'reset') {
       onReset()
+    } else if (
+      parsed.type === 'routing' &&
+      typeof parsed.model === 'string' &&
+      typeof parsed.reason === 'string'
+    ) {
+      onRouting(parsed.model, parsed.reason, parsed.suggested_model)
     } else if (parsed.type === 'complete' && parsed.assistant_message) {
       receivedMessages.assistant = parsed.assistant_message
     } else if (parsed.type === 'error') {
@@ -334,16 +408,31 @@ export async function streamChatMessage(
   modelPreference: ModelPreference = 'auto',
   onReset: () => void = () => undefined,
   attachments: File[] = [],
+  automaticModelSwitching = true,
+  onRouting: (
+    model: string,
+    reason: string,
+    suggestedModel?: string,
+  ) => void = () => undefined,
+  documents: File[] = [],
 ) {
   let body: object | FormData = {
     content,
     model_preference: modelPreference,
+    automatic_model_switching: automaticModelSwitching,
   }
-  if (attachments.length > 0) {
+  if (attachments.length > 0 || documents.length > 0) {
     const formData = new FormData()
     formData.append('content', content)
     formData.append('model_preference', modelPreference)
+    formData.append(
+      'automatic_model_switching',
+      String(automaticModelSwitching),
+    )
     attachments.forEach((file) => formData.append('images', file, file.name))
+    documents.forEach((file) =>
+      formData.append('documents', file, file.name),
+    )
     body = formData
   }
 
@@ -354,6 +443,7 @@ export async function streamChatMessage(
     onToken,
     signal,
     onReset,
+    onRouting,
   )
 }
 
@@ -365,14 +455,24 @@ export async function retryChatMessageStream(
   signal: AbortSignal,
   modelPreference: ModelPreference = 'auto',
   onReset: () => void = () => undefined,
+  automaticModelSwitching = true,
+  onRouting: (
+    model: string,
+    reason: string,
+    suggestedModel?: string,
+  ) => void = () => undefined,
 ) {
   return consumeChatStream(
     `/conversations/${conversationId}/messages/${messageId}/retry/stream`,
-    { model_preference: modelPreference },
+    {
+      model_preference: modelPreference,
+      automatic_model_switching: automaticModelSwitching,
+    },
     onUserMessage,
     onToken,
     signal,
     onReset,
+    onRouting,
   )
 }
 

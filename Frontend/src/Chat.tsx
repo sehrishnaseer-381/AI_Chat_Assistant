@@ -17,6 +17,7 @@ import {
   MessageSquare,
   Search,
   Plus,
+  FileText,
   Send,
   PanelLeftClose,
   PanelLeftOpen,
@@ -32,6 +33,9 @@ import {
   Copy,
   Sun,
   Share2,
+  ChevronDown,
+  Zap,
+  Eye,
 } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -40,6 +44,8 @@ import {
   getUserConversations,
   searchConversations,
   getConversationMessages,
+  getAvailableModels,
+  deleteConversationDocument,
   renameConversation,
   deleteConversation,
   editMessage,
@@ -48,29 +54,76 @@ import {
   retryChatMessageStream,
   type Conversation,
   type ChatMessage,
+  type ChatAttachment,
+  type DocumentChatAttachment,
   type ModelPreference,
+  type ModelCatalogEntry,
 } from './api'
 import './Chat.css'
 
 type PendingAttachment = {
   id: string
   file: File
-  previewUrl: string
+  kind: 'image' | 'document'
+  previewUrl?: string
+}
+
+function isDocumentAttachment(
+  attachment: ChatAttachment,
+): attachment is DocumentChatAttachment {
+  return 'kind' in attachment && attachment.kind === 'document'
+}
+
+type FailedMessage = {
+  conversationId: number
+  content: string
+  modelPreference: ModelPreference
+  automaticModelSwitching: boolean
+  messageId?: number
 }
 
 const MAX_IMAGE_COUNT = 3
 const MAX_IMAGE_SIZE_BYTES = 4 * 1024 * 1024
 const MAX_TOTAL_IMAGE_SIZE_BYTES = MAX_IMAGE_COUNT * MAX_IMAGE_SIZE_BYTES
+const MAX_DOCUMENT_COUNT = 5
+const MAX_DOCUMENT_SIZE_BYTES = 10 * 1024 * 1024
+const MAX_TOTAL_DOCUMENT_SIZE_BYTES = 25 * 1024 * 1024
+const modelSettingsStorageKey = (key: string) =>
+  `chat-model-settings:${sessionStorage.getItem('user_id') ?? 'anonymous'}:${key}`
 const SUPPORTED_IMAGE_TYPES = new Set([
   'image/png',
   'image/jpeg',
   'image/webp',
 ])
+const SUPPORTED_DOCUMENT_TYPES = new Map([
+  ['.pdf', 'application/pdf'],
+  ['.txt', 'text/plain'],
+  [
+    '.docx',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  ],
+])
 
 function isModelPreference(value: string): value is ModelPreference {
   return value === 'auto' ||
+    value === 'fast' ||
+    value === 'standard' ||
+    value === 'advanced' ||
     value === 'openai/gpt-oss-20b' ||
-    value === 'openai/gpt-oss-120b'
+    value === 'openai/gpt-oss-120b' ||
+    value === 'qwen_vision'
+}
+
+function getModelPreferenceLabel(
+  preference: ModelPreference,
+  catalog: ModelCatalogEntry[],
+) {
+  if (preference === 'auto') return 'Auto'
+  if (preference === 'fast') return 'Fast'
+  if (preference === 'standard') return 'Standard'
+  if (preference === 'advanced') return 'Advanced'
+  return catalog.find((model) => model.id === preference)?.name ??
+    preference
 }
 
 function getApiErrorMessage(error: unknown, fallback: string): string {
@@ -133,12 +186,59 @@ export default function Chat() {
   >([])
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false)
   const [attachmentError, setAttachmentError] = useState('')
+  const [defaultModelPreference, setDefaultModelPreference] =
+    useState<ModelPreference>(() => {
+      const savedPreference =
+        localStorage.getItem(modelSettingsStorageKey('default')) ??
+        localStorage.getItem('default-model-preference') ??
+        localStorage.getItem('model-preference')
+      return savedPreference && isModelPreference(savedPreference)
+        ? savedPreference
+        : 'auto'
+    })
   const [modelPreference, setModelPreference] = useState<ModelPreference>(() => {
-    const savedPreference = localStorage.getItem('model-preference')
+    const savedPreference =
+      localStorage.getItem(modelSettingsStorageKey('default')) ??
+      localStorage.getItem('default-model-preference') ??
+      localStorage.getItem('model-preference')
     return savedPreference && isModelPreference(savedPreference)
       ? savedPreference
       : 'auto'
   })
+  const [conversationModelPreferences, setConversationModelPreferences] =
+    useState<Record<string, ModelPreference>>(() => {
+      try {
+        const saved = localStorage.getItem(
+          modelSettingsStorageKey('conversations'),
+        ) ?? localStorage.getItem('conversation-model-preferences')
+        const parsed: unknown = saved ? JSON.parse(saved) : {}
+        if (typeof parsed !== 'object' || parsed === null) return {}
+        const validPreferences: Record<string, ModelPreference> = {}
+        for (const [conversationId, value] of Object.entries(parsed)) {
+          if (typeof value === 'string' && isModelPreference(value)) {
+            validPreferences[conversationId] = value
+          }
+        }
+        return validPreferences
+      } catch {
+        return {}
+      }
+    })
+  const [automaticModelSwitching, setAutomaticModelSwitching] = useState(
+    () => {
+      const savedSetting =
+        localStorage.getItem(
+          modelSettingsStorageKey('automatic-switching'),
+        ) ?? localStorage.getItem('automatic-model-switching')
+      return savedSetting !== 'false'
+    },
+  )
+  const [modelCatalog, setModelCatalog] = useState<ModelCatalogEntry[]>([])
+  const [modelCatalogError, setModelCatalogError] = useState('')
+  const [modelSelectorOpen, setModelSelectorOpen] = useState(false)
+  const [routedModel, setRoutedModel] = useState('')
+  const [routingReason, setRoutingReason] = useState('')
+  const [modelSuggestion, setModelSuggestion] = useState('')
   const [conversations, setConversations] = useState<Conversation[]>([])
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [activeConversationId, setActiveConversationId] =
@@ -170,12 +270,7 @@ export default function Chat() {
   const [isDeleting, setIsDeleting] = useState(false)
   const [isRenaming, setIsRenaming] = useState(false)
 
-  const [failedMessage, setFailedMessage] = useState<{
-  conversationId: number
-  content: string
-  modelPreference: ModelPreference
-  messageId?: number
-} | null>(null)
+  const [failedMessage, setFailedMessage] = useState<FailedMessage | null>(null)
   const [editingMessageId, setEditingMessageId] = useState<number | null>(null)
   const [editedPrompt, setEditedPrompt] = useState('')
   const [editingMessageError, setEditingMessageError] = useState('')
@@ -206,11 +301,32 @@ export default function Chat() {
   const initialConversationHandledRef = useRef(false)
   const pendingAttachmentsRef = useRef<PendingAttachment[]>([])
   const imageInputRef = useRef<HTMLInputElement>(null)
+  const documentInputRef = useRef<HTMLInputElement>(null)
   const cameraInputRef = useRef<HTMLInputElement>(null)
   const attachmentMenuRef = useRef<HTMLDivElement>(null)
+  const modelSelectorRef = useRef<HTMLDivElement>(null)
 
   const userId = Number(sessionStorage.getItem('user_id'))
   const userEmail = sessionStorage.getItem('user_email') || 'User'
+
+  const chooseModelPreference = useCallback(
+    (preference: ModelPreference) => {
+      setModelPreference(preference)
+      setRoutedModel('')
+      setRoutingReason('')
+      setModelSuggestion('')
+      if (activeConversationId === null) {
+        setDefaultModelPreference(preference)
+        return
+      }
+
+      setConversationModelPreferences((previous) => ({
+        ...previous,
+        [activeConversationId]: preference,
+      }))
+    },
+    [activeConversationId],
+  )
 
   useLayoutEffect(() => {
     const textarea = composerInputRef.current
@@ -224,40 +340,66 @@ export default function Chat() {
   }, [message])
 
   const clearPendingAttachments = useCallback(() => {
-    pendingAttachmentsRef.current.forEach((attachment) =>
-      URL.revokeObjectURL(attachment.previewUrl),
-    )
+    pendingAttachmentsRef.current.forEach((attachment) => {
+      if (attachment.previewUrl) URL.revokeObjectURL(attachment.previewUrl)
+    })
     pendingAttachmentsRef.current = []
     setPendingAttachments([])
   }, [])
 
-  const handleAttachmentSelection = (files: FileList | null) => {
+  const handleAttachmentSelection = (
+    files: FileList | null,
+    kind: PendingAttachment['kind'],
+  ) => {
     if (!files?.length) return
 
     const selected = Array.from(files)
     const current = pendingAttachmentsRef.current
-    let totalSize = current.reduce(
-      (total, attachment) => total + attachment.file.size,
-      0,
-    )
+    let totalSize = current
+      .filter((attachment) => attachment.kind === kind)
+      .reduce((total, attachment) => total + attachment.file.size, 0)
+    const maxCount =
+      kind === 'image' ? MAX_IMAGE_COUNT : MAX_DOCUMENT_COUNT
+    const maxFileSize =
+      kind === 'image'
+        ? MAX_IMAGE_SIZE_BYTES
+        : MAX_DOCUMENT_SIZE_BYTES
+    const maxTotalSize =
+      kind === 'image'
+        ? MAX_TOTAL_IMAGE_SIZE_BYTES
+        : MAX_TOTAL_DOCUMENT_SIZE_BYTES
     const next = [...current]
     let error = ''
 
     for (const file of selected) {
-      if (!SUPPORTED_IMAGE_TYPES.has(file.type)) {
-        error = 'Choose a PNG, JPG, JPEG, or WEBP image.'
+      if (kind === 'image') {
+        if (!SUPPORTED_IMAGE_TYPES.has(file.type)) {
+          error = 'Choose a PNG, JPG, JPEG, or WEBP image.'
+          continue
+        }
+      } else {
+        const extension = file.name.slice(file.name.lastIndexOf('.')).toLowerCase()
+        if (SUPPORTED_DOCUMENT_TYPES.get(extension) !== file.type) {
+          error = 'Choose a PDF, TXT, or DOCX document.'
+          continue
+        }
+      }
+      if (file.size > maxFileSize) {
+        error = kind === 'image'
+          ? 'Each image must be 4 MB or smaller.'
+          : 'Each document must be 10 MB or smaller.'
         continue
       }
-      if (file.size > MAX_IMAGE_SIZE_BYTES) {
-        error = 'Each image must be 4 MB or smaller.'
-        continue
-      }
-      if (next.length >= MAX_IMAGE_COUNT) {
-        error = 'Attach no more than 3 images.'
+      if (next.filter((item) => item.kind === kind).length >= maxCount) {
+        error = kind === 'image'
+          ? 'Attach no more than 3 images.'
+          : 'Attach no more than 5 documents.'
         break
       }
-      if (totalSize + file.size > MAX_TOTAL_IMAGE_SIZE_BYTES) {
-        error = 'The combined image size cannot exceed 12 MB.'
+      if (totalSize + file.size > maxTotalSize) {
+        error = kind === 'image'
+          ? 'The combined image size cannot exceed 12 MB.'
+          : 'The combined document size cannot exceed 25 MB.'
         continue
       }
 
@@ -265,7 +407,10 @@ export default function Chat() {
       next.push({
         id: crypto.randomUUID(),
         file,
-        previewUrl: URL.createObjectURL(file),
+        kind,
+        ...(kind === 'image'
+          ? { previewUrl: URL.createObjectURL(file) }
+          : {}),
       })
     }
 
@@ -278,7 +423,7 @@ export default function Chat() {
     const removed = pendingAttachmentsRef.current.find(
       (attachment) => attachment.id === id,
     )
-    if (removed) URL.revokeObjectURL(removed.previewUrl)
+    if (removed?.previewUrl) URL.revokeObjectURL(removed.previewUrl)
     const next = pendingAttachmentsRef.current.filter(
       (attachment) => attachment.id !== id,
     )
@@ -287,19 +432,86 @@ export default function Chat() {
     setAttachmentError('')
   }
 
+  const removeConversationDocument = async (documentId: number) => {
+    if (activeConversationId === null || sending) return
+    if (!window.confirm('Delete this document from the conversation?')) return
+
+    try {
+      await deleteConversationDocument(activeConversationId, documentId)
+      setMessages((previous) =>
+        previous.map((item) => ({
+          ...item,
+          attachments: item.attachments?.filter(
+            (attachment) =>
+              !(
+                isDocumentAttachment(attachment) &&
+                attachment.document_id === documentId
+              ),
+          ),
+        })),
+      )
+      setAttachmentError('')
+    } catch (error) {
+      setAttachmentError(
+        getApiErrorMessage(
+          error,
+          'Could not delete the document. Please try again.',
+        ),
+      )
+    }
+  }
+
   useEffect(() => {
     localStorage.setItem('chat-theme', theme)
   }, [theme])
 
   useEffect(() => {
-    localStorage.setItem('model-preference', modelPreference)
-  }, [modelPreference])
+    localStorage.setItem(
+      modelSettingsStorageKey('default'),
+      defaultModelPreference,
+    )
+  }, [defaultModelPreference])
+
+  useEffect(() => {
+    localStorage.setItem(
+      modelSettingsStorageKey('conversations'),
+      JSON.stringify(conversationModelPreferences),
+    )
+  }, [conversationModelPreferences])
+
+  useEffect(() => {
+    localStorage.setItem(
+      modelSettingsStorageKey('automatic-switching'),
+      String(automaticModelSwitching),
+    )
+  }, [automaticModelSwitching])
+
+  useEffect(() => {
+    let active = true
+    void getAvailableModels()
+      .then((catalog) => {
+        if (active) {
+          setModelCatalog(catalog)
+          setModelCatalogError('')
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setModelCatalogError('Model availability could not be loaded.')
+        }
+      })
+    return () => {
+      active = false
+    }
+  }, [])
 
   useEffect(
     () => () => {
-      pendingAttachmentsRef.current.forEach((attachment) =>
-        URL.revokeObjectURL(attachment.previewUrl),
-      )
+    pendingAttachmentsRef.current.forEach((attachment) => {
+      if (attachment.previewUrl) {
+        URL.revokeObjectURL(attachment.previewUrl)
+      }
+    })
     },
     [],
   )
@@ -320,6 +532,23 @@ export default function Chat() {
     return () =>
       document.removeEventListener('pointerdown', closeOnOutsideClick)
   }, [attachmentMenuOpen])
+
+  useEffect(() => {
+    if (!modelSelectorOpen) return
+
+    const closeOnOutsideClick = (event: PointerEvent) => {
+      if (
+        event.target instanceof Node &&
+        !modelSelectorRef.current?.contains(event.target)
+      ) {
+        setModelSelectorOpen(false)
+      }
+    }
+
+    document.addEventListener('pointerdown', closeOnOutsideClick)
+    return () =>
+      document.removeEventListener('pointerdown', closeOnOutsideClick)
+  }, [modelSelectorOpen])
 
   useEffect(() => {
     const mobileLayout = window.matchMedia('(max-width: 800px)')
@@ -489,6 +718,13 @@ export default function Chat() {
     const requestVersion = ++requestVersionRef.current
 
     setActiveConversationId(conversationId)
+    setModelPreference(
+      conversationModelPreferences[String(conversationId)] ??
+        defaultModelPreference,
+    )
+    setRoutedModel('')
+    setRoutingReason('')
+    setModelSuggestion('')
     setMessages([])
     setMessage('')
     setAttachmentError('')
@@ -521,7 +757,11 @@ export default function Chat() {
         setLoadingMessages(false)
       }
     }
-  }, [clearPendingAttachments])
+  }, [
+    clearPendingAttachments,
+    conversationModelPreferences,
+    defaultModelPreference,
+  ])
 
   const toggleConversationSearch = () => {
     if (searchOpen) {
@@ -573,6 +813,10 @@ export default function Chat() {
 
       requestVersionRef.current += 1
       setActiveConversationId(conversation.id)
+      setModelPreference(defaultModelPreference)
+      setRoutedModel('')
+      setRoutingReason('')
+      setModelSuggestion('')
       setMessages([])
       setMessage('')
       setLoadingMessages(false)
@@ -587,7 +831,6 @@ export default function Chat() {
     }
   }
 
-
 const handleSend = async (event?: FormEvent<HTMLFormElement>) => {
   event?.preventDefault()
 
@@ -601,6 +844,33 @@ const handleSend = async (event?: FormEvent<HTMLFormElement>) => {
     loadingMessages ||
     regeneratingMessageId !== null
   ) return
+
+  let requestModelPreference = modelPreference
+  if (
+    pendingAttachmentsRef.current.some(
+      (attachment) => attachment.kind === 'image',
+    ) &&
+    (modelPreference === 'openai/gpt-oss-20b' ||
+      modelPreference === 'openai/gpt-oss-120b')
+  ) {
+    if (!automaticModelSwitching) {
+      setAttachmentError(
+        'The selected model cannot analyze images. Choose Qwen 3.8 27B or enable automatic switching.',
+      )
+      return
+    }
+    const visionModel = modelCatalog.find(
+      (item) => item.id === 'qwen_vision',
+    )
+    if (
+      !window.confirm(
+        `The selected model cannot analyze images. Switch this request to ${visionModel?.model_id ?? 'Qwen 3.8 27B'}?`,
+      )
+    ) {
+      return
+    }
+    requestModelPreference = 'auto'
+  }
 
   if (!conversationId) {
     if (!Number.isInteger(userId) || userId <= 0) {
@@ -619,6 +889,10 @@ const handleSend = async (event?: FormEvent<HTMLFormElement>) => {
       ])
       requestVersionRef.current += 1
       setActiveConversationId(conversation.id)
+      setModelPreference(defaultModelPreference)
+      setRoutedModel('')
+      setRoutingReason('')
+      setModelSuggestion('')
       setMessages([])
       setLoadingMessages(false)
       setRenamingConversationId(null)
@@ -643,7 +917,15 @@ const handleSend = async (event?: FormEvent<HTMLFormElement>) => {
   setChatError('')
   setMessage('')
   setStreamedResponse('')
-  setFailedMessage({ conversationId, content, modelPreference })
+  setRoutedModel('')
+  setRoutingReason('')
+  setModelSuggestion('')
+  setFailedMessage({
+    conversationId,
+    content,
+    modelPreference: requestModelPreference,
+    automaticModelSwitching,
+  })
   activeChatAbortRef.current = controller
 
   try {
@@ -668,13 +950,26 @@ const handleSend = async (event?: FormEvent<HTMLFormElement>) => {
         }
       },
       controller.signal,
-      modelPreference,
+      requestModelPreference,
       () => {
         if (requestVersionRef.current === requestVersion) {
           setStreamedResponse('')
         }
       },
-      attachmentsToSend.map((attachment) => attachment.file),
+      attachmentsToSend
+        .filter((attachment) => attachment.kind === 'image')
+        .map((attachment) => attachment.file),
+      automaticModelSwitching,
+      (model, reason, suggestedModel) => {
+        if (requestVersionRef.current === requestVersion) {
+          setRoutedModel(model)
+          setRoutingReason(reason)
+          setModelSuggestion(suggestedModel ?? '')
+        }
+      },
+      attachmentsToSend
+        .filter((attachment) => attachment.kind === 'document')
+        .map((attachment) => attachment.file),
     )
 
     // Ignore results if the conversation changed or was deleted.
@@ -708,7 +1003,8 @@ const handleSend = async (event?: FormEvent<HTMLFormElement>) => {
         setFailedMessage({
           conversationId,
           content,
-          modelPreference,
+          modelPreference: requestModelPreference,
+          automaticModelSwitching,
           messageId: persistedUserMessageId,
         })
       } else {
@@ -747,6 +1043,8 @@ const handleRetryFailedMessage = async () => {
   setSending(true)
   setChatError('')
   setStreamedResponse('')
+  setRoutedModel('')
+  setRoutingReason('')
   activeChatAbortRef.current = controller
 
   try {
@@ -780,6 +1078,17 @@ const handleRetryFailedMessage = async () => {
           requestVersionRef.current === requestVersion
         ) {
           setStreamedResponse('')
+        }
+      },
+      failed.automaticModelSwitching,
+      (model, reason, suggestedModel) => {
+        if (
+          activeConversationId === failed.conversationId &&
+          requestVersionRef.current === requestVersion
+        ) {
+          setRoutedModel(model)
+          setRoutingReason(reason)
+          setModelSuggestion(suggestedModel ?? '')
         }
       },
     )
@@ -864,6 +1173,30 @@ const handleRetryFailedMessage = async () => {
       setEditingMessageError('')
       return
     }
+    let requestModelPreference = modelPreference
+    if (
+      Boolean(originalMessage.attachments?.length) &&
+      (modelPreference === 'openai/gpt-oss-20b' ||
+        modelPreference === 'openai/gpt-oss-120b')
+    ) {
+      if (!automaticModelSwitching) {
+        setEditingMessageError(
+          'This model cannot analyze the attached images. Choose Qwen 3.8 27B or enable automatic switching.',
+        )
+        return
+      }
+      const visionModel = modelCatalog.find(
+        (item) => item.id === 'qwen_vision',
+      )
+      if (
+        !window.confirm(
+          `This model cannot analyze the attached images. Switch this request to ${visionModel?.model_id ?? 'Qwen 3.8 27B'}?`,
+        )
+      ) {
+        return
+      }
+      requestModelPreference = 'auto'
+    }
 
     setSavingEditedMessage(true)
     setEditingMessageError('')
@@ -873,7 +1206,8 @@ const handleRetryFailedMessage = async () => {
         conversationId,
         editingMessageId,
         nextValue,
-        modelPreference,
+        requestModelPreference,
+        automaticModelSwitching,
       )
 
       if (
@@ -939,6 +1273,40 @@ const handleRetryFailedMessage = async () => {
       return
     }
 
+    let requestModelPreference = modelPreference
+    const assistantIndex = messages.findIndex(
+      (item) => item.id === assistantMessageId,
+    )
+    const precedingUserMessage = messages
+      .slice(0, assistantIndex)
+      .reverse()
+      .find((item) => item.role === 'user')
+    if (
+      precedingUserMessage?.attachments?.length &&
+      (modelPreference === 'openai/gpt-oss-20b' ||
+        modelPreference === 'openai/gpt-oss-120b')
+    ) {
+      if (!automaticModelSwitching) {
+        setRegenerationError({
+          messageId: assistantMessageId,
+          content:
+            'This model cannot analyze the attached images. Choose Qwen 3.8 27B or enable automatic switching.',
+        })
+        return
+      }
+      const visionModel = modelCatalog.find(
+        (item) => item.id === 'qwen_vision',
+      )
+      if (
+        !window.confirm(
+          `This model cannot analyze the attached images. Switch this request to ${visionModel?.model_id ?? 'Qwen 3.8 27B'}?`,
+        )
+      ) {
+        return
+      }
+      requestModelPreference = 'auto'
+    }
+
     const requestVersion = requestVersionRef.current
     setRegeneratingMessageId(assistantMessageId)
     setRegenerationError(null)
@@ -947,7 +1315,8 @@ const handleRetryFailedMessage = async () => {
       const updatedMessage = await regenerateAssistantMessage(
         conversationId,
         assistantMessageId,
-        modelPreference,
+        requestModelPreference,
+        automaticModelSwitching,
       )
 
       if (
@@ -1175,6 +1544,9 @@ const handleRetryFailedMessage = async () => {
             await selectConversation(remainingConversations[0].id)
           } else {
             setActiveConversationId(null)
+            setModelPreference(defaultModelPreference)
+            setRoutedModel('')
+            setRoutingReason('')
           }
         }
 
@@ -1198,6 +1570,37 @@ const handleRetryFailedMessage = async () => {
 
   const searchActive = Boolean(searchQuery.trim())
   const searchItems = searchActive ? searchResults : conversations.slice(0, 6)
+  const modelModes: {
+    id: ModelPreference
+    title: string
+    description: string
+    icon: typeof Sparkles
+  }[] = [
+    {
+      id: 'auto',
+      title: 'Auto',
+      description: 'Route each request to a suitable model.',
+      icon: Sparkles,
+    },
+    {
+      id: 'fast',
+      title: 'Fast',
+      description: 'Prioritize speed for everyday requests.',
+      icon: Zap,
+    },
+    {
+      id: 'standard',
+      title: 'Standard',
+      description: 'Balanced default for everyday tasks.',
+      icon: MessageSquare,
+    },
+    {
+      id: 'advanced',
+      title: 'Advanced',
+      description: 'Use GPT-OSS 120B for complex text tasks.',
+      icon: Bot,
+    },
+  ]
 
 return (
   <div
@@ -1561,6 +1964,32 @@ return (
               </button>
             </>
           )}
+          {routedModel && (
+            <span
+              className="routed-model-status"
+              title={routingReason}
+              role="status"
+            >
+              Using {
+                modelCatalog.find((item) => item.model_id === routedModel)
+                  ?.name ?? routedModel
+              }
+            </span>
+          )}
+          {modelSuggestion && !sending && (
+            <button
+              type="button"
+              className="model-suggestion"
+              title="This suggestion will not change your current selection."
+              onClick={() => chooseModelPreference('advanced')}
+            >
+              Complex task? Try Advanced ({
+                modelCatalog.find(
+                  (item) => item.model_id === modelSuggestion,
+                )?.name ?? modelSuggestion
+              })
+            </button>
+          )}
         </div>
 
         {activeConversationId !== null && (
@@ -1778,19 +2207,64 @@ return (
                         {item.role === 'user' &&
                           Boolean(item.attachments?.length) && (
                             <div className="message-image-attachments">
-                              {item.attachments?.map((attachment) => (
-                                <figure
-                                  className="message-image-attachment"
-                                  key={`${item.id}-${attachment.filename}`}
-                                >
-                                  <img
-                                    src={attachment.data_url}
-                                    alt={attachment.filename}
-                                    loading="lazy"
-                                  />
-                                  <figcaption>{attachment.filename}</figcaption>
-                                </figure>
-                              ))}
+                              {item.attachments?.map((attachment) =>
+                                isDocumentAttachment(attachment) ? (
+                                  <div
+                                    className="message-document-attachment"
+                                    key={`${item.id}-document-${attachment.document_id}`}
+                                    id={
+                                      messages.find((candidate) =>
+                                        candidate.attachments?.some(
+                                          (candidateAttachment) =>
+                                            isDocumentAttachment(
+                                              candidateAttachment,
+                                            ) &&
+                                            candidateAttachment.document_id ===
+                                              attachment.document_id,
+                                        ),
+                                      )?.id === item.id
+                                        ? `document-${attachment.document_id}`
+                                        : undefined
+                                    }
+                                  >
+                                    <FileText size={20} aria-hidden="true" />
+                                    <span>
+                                      <strong>{attachment.filename}</strong>
+                                      <small>
+                                        {attachment.status === 'ready'
+                                          ? 'Ready for questions'
+                                          : attachment.status}
+                                      </small>
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="message-document-remove"
+                                      aria-label={`Delete ${attachment.filename} from this conversation`}
+                                      title="Delete document from this conversation"
+                                      disabled={sending}
+                                      onClick={() =>
+                                        void removeConversationDocument(
+                                          attachment.document_id,
+                                        )
+                                      }
+                                    >
+                                      <X size={15} />
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <figure
+                                    className="message-image-attachment"
+                                    key={`${item.id}-${attachment.filename}`}
+                                  >
+                                    <img
+                                      src={attachment.data_url}
+                                      alt={attachment.filename}
+                                      loading="lazy"
+                                    />
+                                    <figcaption>{attachment.filename}</figcaption>
+                                  </figure>
+                                ),
+                              )}
                             </div>
                           )}
                         {item.role === 'assistant' ? (
@@ -2033,15 +2507,20 @@ return (
 
       <div className="composer-container">
         {pendingAttachments.length > 0 && (
-          <div className="composer-attachments" aria-label="Attached images">
+          <div className="composer-attachments" aria-label="Attached files">
             {pendingAttachments.map((attachment) => (
               <div className="composer-attachment" key={attachment.id}>
-                <img
-                  src={attachment.previewUrl}
-                  alt={attachment.file.name}
-                />
+                {attachment.kind === 'image' && attachment.previewUrl ? (
+                  <img
+                    src={attachment.previewUrl}
+                    alt={attachment.file.name}
+                  />
+                ) : (
+                  <FileText size={22} aria-hidden="true" />
+                )}
                 <span title={attachment.file.name}>
-                  {attachment.file.name}
+                  <strong>{attachment.file.name}</strong>
+                  <small>{sending ? 'Uploading…' : 'Ready to upload'}</small>
                 </span>
                 <button
                   type="button"
@@ -2076,7 +2555,12 @@ return (
               disabled={
                 sending ||
                 creatingChat ||
-                pendingAttachments.length >= MAX_IMAGE_COUNT
+                (pendingAttachments.filter(
+                  (attachment) => attachment.kind === 'image',
+                ).length >= MAX_IMAGE_COUNT &&
+                  pendingAttachments.filter(
+                    (attachment) => attachment.kind === 'document',
+                  ).length >= MAX_DOCUMENT_COUNT)
               }
             >
               <Plus size={21} />
@@ -2093,7 +2577,18 @@ return (
                   }}
                 >
                   <ImageIcon size={17} />
-                  <span>Add photos &amp; files</span>
+                  <span>Upload images</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setAttachmentMenuOpen(false)
+                    documentInputRef.current?.click()
+                  }}
+                >
+                  <FileText size={17} />
+                  <span>Upload PDF, TXT, or DOCX</span>
                 </button>
                 <button
                   type="button"
@@ -2110,6 +2605,142 @@ return (
             )}
           </div>
 
+          <div
+            className="model-selector composer-model-selector"
+            ref={modelSelectorRef}
+          >
+            <button
+              type="button"
+              className="model-selector-trigger"
+              onClick={() => setModelSelectorOpen((open) => !open)}
+              aria-haspopup="menu"
+              aria-expanded={modelSelectorOpen}
+              aria-label={`Model selection: ${getModelPreferenceLabel(modelPreference, modelCatalog)}`}
+              disabled={sending}
+            >
+              <span>{getModelPreferenceLabel(modelPreference, modelCatalog)}</span>
+              <ChevronDown size={15} />
+            </button>
+            {modelSelectorOpen && (
+              <div className="model-selector-menu" role="menu">
+                <div className="model-selector-heading">
+                  <strong>Choose a mode</strong>
+                  <span>Groq · Free-tier eligible</span>
+                </div>
+                {modelModes.map((mode) => {
+                  const ModeIcon = mode.icon
+                  return (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={modelPreference === mode.id}
+                      className={`model-selector-option ${
+                        modelPreference === mode.id ? 'selected' : ''
+                      }`}
+                      onClick={() => {
+                        chooseModelPreference(mode.id)
+                        setModelSelectorOpen(false)
+                      }}
+                    >
+                      <ModeIcon size={17} />
+                      <span>
+                        <strong>{mode.title}</strong>
+                        <small>{mode.description}</small>
+                      </span>
+                      {modelPreference === mode.id && <Check size={16} />}
+                    </button>
+                  )
+                })}
+                <div className="model-selector-divider" />
+                <div className="model-selector-heading">
+                  <strong>Available models</strong>
+                  <span>Provider · model ID</span>
+                </div>
+                {modelCatalogError && (
+                  <p className="model-catalog-error" role="alert">
+                    {modelCatalogError}
+                  </p>
+                )}
+                {modelCatalog.map((model) => (
+                  <button
+                    key={model.id}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={modelPreference === model.id}
+                    disabled={!model.available}
+                    className={`model-selector-option model-catalog-option ${
+                      modelPreference === model.id ? 'selected' : ''
+                    }`}
+                    onClick={() => {
+                      chooseModelPreference(model.id)
+                      setModelSelectorOpen(false)
+                    }}
+                  >
+                    {model.modalities.includes('image') ? (
+                      <Eye size={17} />
+                    ) : (
+                      <Bot size={17} />
+                    )}
+                    <span>
+                      <strong>{model.name}</strong>
+                      <small>{model.provider} · {model.model_id}</small>
+                      <small>{model.description}</small>
+                      <small>
+                        {model.speed} · {model.capabilities.join(' · ')}
+                      </small>
+                      <small>
+                        {model.availability}
+                        {model.free_tier ? ' · Free-tier eligible' : ''}
+                      </small>
+                    </span>
+                    {modelPreference === model.id && <Check size={16} />}
+                  </button>
+                ))}
+                <div className="model-selector-divider" />
+                <button
+                  type="button"
+                  className="model-selector-setting"
+                  onClick={() =>
+                    setAutomaticModelSwitching((enabled) => !enabled)
+                  }
+                  role="menuitemcheckbox"
+                  aria-checked={automaticModelSwitching}
+                >
+                  <span>
+                    <strong>Automatic model switching</strong>
+                    <small>
+                      Allow compatible free-model fallback when needed.
+                    </small>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={automaticModelSwitching}
+                    readOnly
+                    tabIndex={-1}
+                  />
+                </button>
+                <div className="model-selector-setting free-only-setting">
+                  <span>
+                    <strong>Free-tier models only</strong>
+                    <small>Enforced; paid models are not integrated.</small>
+                  </span>
+                  <input type="checkbox" checked readOnly disabled />
+                </div>
+                <button
+                  type="button"
+                  className="model-selector-default"
+                  onClick={() => {
+                    setDefaultModelPreference(modelPreference)
+                    setModelSelectorOpen(false)
+                  }}
+                >
+                  Set {getModelPreferenceLabel(modelPreference, modelCatalog)} as my default
+                </button>
+              </div>
+            )}
+          </div>
+
           <textarea
             ref={composerInputRef}
             value={message}
@@ -2121,25 +2752,6 @@ return (
           />
 
           <div className="composer-controls">
-            <label className="model-picker">
-              <span className="visually-hidden">Model</span>
-              <select
-                value={modelPreference}
-                onChange={(event) => {
-                  const preference = event.currentTarget.value
-                  if (isModelPreference(preference)) {
-                    setModelPreference(preference)
-                  }
-                }}
-                aria-label="Choose model"
-                disabled={sending}
-              >
-                <option value="auto">Auto</option>
-                <option value="openai/gpt-oss-20b">GPT-OSS 20B</option>
-                <option value="openai/gpt-oss-120b">GPT-OSS 120B</option>
-              </select>
-            </label>
-
             <button
               type="submit"
               className="send-button"
@@ -2165,10 +2777,22 @@ return (
           accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
           multiple
           onChange={(event) => {
-            handleAttachmentSelection(event.currentTarget.files)
+            handleAttachmentSelection(event.currentTarget.files, 'image')
             event.currentTarget.value = ''
           }}
           aria-label="Choose image files"
+        />
+        <input
+          ref={documentInputRef}
+          className="visually-hidden"
+          type="file"
+          accept=".pdf,.txt,.docx,application/pdf,text/plain,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          multiple
+          onChange={(event) => {
+            handleAttachmentSelection(event.currentTarget.files, 'document')
+            event.currentTarget.value = ''
+          }}
+          aria-label="Choose PDF, TXT, or DOCX documents"
         />
         <input
           ref={cameraInputRef}
@@ -2177,7 +2801,7 @@ return (
           accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
           capture="environment"
           onChange={(event) => {
-            handleAttachmentSelection(event.currentTarget.files)
+            handleAttachmentSelection(event.currentTarget.files, 'image')
             event.currentTarget.value = ''
           }}
           aria-label="Take a photo"

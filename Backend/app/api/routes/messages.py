@@ -8,10 +8,15 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.db.session import get_db
-from app.models import Conversation, Message, User
+from app.models import Conversation, Document, Message, User
 from app.schemas.chat import ChatResponse, ModelSelectionRequest
 from app.schemas.message import MessageCreate, MessageRead, MessageUpdate
-from app.services.ai_service import generate_reply, synchronize_graph_history
+from app.services.ai_service import (
+    ModelInvocationOptions,
+    generate_reply,
+    synchronize_graph_history,
+)
+from app.services.document_service import retrieve_document_context_async
 
 
 logger = logging.getLogger(__name__)
@@ -193,11 +198,28 @@ async def edit_message(
     ]
 
     try:
+        generation_options: ModelInvocationOptions = {}
+        if not payload.automatic_model_switching:
+            generation_options["automatic_model_switching"] = False
+        document_context = await retrieve_document_context_async(
+            db,
+            current_user.id,
+            conversation_id,
+            new_content,
+            any(
+                isinstance(attachment, dict)
+                and attachment.get("kind") == "document"
+                for attachment in message.attachments
+            ),
+        )
+        if document_context:
+            generation_options["document_context"] = document_context
         reply = await generate_reply(
             messages=response_messages,
             graph=request.app.state.graph,
             conversation_id=conversation_id,
             model_preference=payload.model_preference,
+            **generation_options,
         )
     except Exception as exc:
         db.rollback()
@@ -315,13 +337,30 @@ async def regenerate_assistant_message(
     graph = request.app.state.graph
 
     try:
+        selection = payload or ModelSelectionRequest()
+        generation_options: ModelInvocationOptions = {}
+        if not selection.automatic_model_switching:
+            generation_options["automatic_model_switching"] = False
+        prompt_message = messages[user_index]
+        document_context = await retrieve_document_context_async(
+            db,
+            current_user.id,
+            conversation_id,
+            prompt_message.content,
+            any(
+                isinstance(attachment, dict)
+                and attachment.get("kind") == "document"
+                for attachment in prompt_message.attachments
+            ),
+        )
+        if document_context:
+            generation_options["document_context"] = document_context
         reply = await generate_reply(
             messages=prompt_history,
             graph=graph,
             conversation_id=conversation_id,
-            model_preference=(
-                payload or ModelSelectionRequest()
-            ).model_preference,
+            model_preference=selection.model_preference,
+            **generation_options,
         )
     except Exception as exc:
         db.rollback()
@@ -373,3 +412,47 @@ async def regenerate_assistant_message(
         ) from exc
 
     return assistant_message
+
+
+@router.delete(
+    "/conversations/{conversation_id}/documents/{document_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def delete_document(
+    conversation_id: int,
+    document_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> None:
+    get_owned_conversation(conversation_id, current_user, db)
+    document = db.scalar(
+        select(Document).where(
+            Document.id == document_id,
+            Document.user_id == current_user.id,
+            Document.conversation_id == conversation_id,
+        )
+    )
+    if document is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        )
+
+    messages = db.scalars(
+        select(Message).where(Message.conversation_id == conversation_id)
+    ).all()
+    for message in messages:
+        updated_attachments = [
+            attachment
+            for attachment in message.attachments
+            if not (
+                isinstance(attachment, dict)
+                and attachment.get("kind") == "document"
+                and attachment.get("document_id") == document_id
+            )
+        ]
+        if len(updated_attachments) != len(message.attachments):
+            message.attachments = updated_attachments
+
+    db.delete(document)
+    db.commit()

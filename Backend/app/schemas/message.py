@@ -15,12 +15,22 @@ class MessageCreate(BaseModel):
 class MessageUpdate(BaseModel):
     content: str = Field(min_length=1, max_length=12000)
     model_preference: ModelPreference = "auto"
+    automatic_model_switching: bool = True
 
 
 class ImageAttachment(BaseModel):
     filename: str
     content_type: str
     data_url: str
+
+
+class DocumentAttachment(BaseModel):
+    kind: Literal["document"]
+    document_id: int
+    filename: str
+    content_type: str
+    size: int
+    status: Literal["processing", "ready", "failed"]
 
 
 class MessageRead(BaseModel):
@@ -30,5 +40,7 @@ class MessageRead(BaseModel):
     conversation_id: int
     role: str
     content: str
-    attachments: list[ImageAttachment] = Field(default_factory=list)
+    attachments: list[ImageAttachment | DocumentAttachment] = Field(
+        default_factory=list,
+    )
     created_at: datetime

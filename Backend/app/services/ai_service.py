@@ -1,4 +1,6 @@
 
+from typing import TypedDict
+
 from app.services.graph_service import (
     generate_graph_reply,
     stream_graph_reply,
@@ -7,11 +9,18 @@ from app.services.graph_service import (
 from app.schemas.model import ModelPreference
 
 
+class ModelInvocationOptions(TypedDict, total=False):
+    automatic_model_switching: bool
+    document_context: str
+
+
 async def generate_reply(
     messages: list[dict[str, object]],
     graph,
     conversation_id: int,
     model_preference: ModelPreference = "auto",
+    automatic_model_switching: bool = True,
+    document_context: str = "",
 ) -> str:
 
     return await generate_graph_reply(
@@ -19,6 +28,8 @@ async def generate_reply(
         graph=graph,
         conversation_id=conversation_id,
         model_preference=model_preference,
+        automatic_model_switching=automatic_model_switching,
+        document_context=document_context,
     )
 
 
@@ -39,11 +50,15 @@ async def stream_reply(
     graph,
     conversation_id: int,
     model_preference: ModelPreference = "auto",
+    automatic_model_switching: bool = True,
+    document_context: str = "",
 ):
     async for event in stream_graph_reply(
         messages=messages,
         graph=graph,
         conversation_id=conversation_id,
         model_preference=model_preference,
+        automatic_model_switching=automatic_model_switching,
+        document_context=document_context,
     ):
         yield event

@@ -1,8 +1,9 @@
 ﻿
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -33,6 +34,29 @@ class Settings(BaseSettings):
         ge=0.0,
         le=2.0,
     )
+    document_embedding_model: str = Field(
+        default="BAAI/bge-small-en-v1.5",
+        min_length=1,
+    )
+    document_embedding_dimensions: Literal[384] = 384
+    document_chunk_size: int = Field(
+        default=400,
+        ge=50,
+        le=512,
+        description="Maximum FastEmbed tokenizer tokens in each document chunk.",
+    )
+    document_chunk_overlap: int = Field(
+        default=50,
+        ge=0,
+        le=200,
+        description="Maximum overlapping FastEmbed tokenizer tokens per chunk.",
+    )
+    document_retrieval_limit: int = Field(default=5, ge=1, le=10)
+    document_max_context_characters: int = Field(
+        default=12000,
+        ge=1000,
+        le=40000,
+    )
     database_url: str
 
     jwt_secret_key: str
@@ -48,6 +72,15 @@ class Settings(BaseSettings):
         case_sensitive=False,
         extra="ignore",
     )
+
+    @model_validator(mode="after")
+    def validate_document_chunking(self) -> "Settings":
+        if self.document_chunk_overlap >= self.document_chunk_size:
+            raise ValueError(
+                "DOCUMENT_CHUNK_OVERLAP must be smaller than "
+                "DOCUMENT_CHUNK_SIZE."
+            )
+        return self
 
 
 @lru_cache

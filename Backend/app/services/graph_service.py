@@ -19,7 +19,6 @@ from langgraph.prebuilt import ToolNode, tools_condition
 from app.core.config import get_settings
 from app.services.model_router import (
     ModelPreference,
-    ModelSelection,
     build_model_registry,
     configured_model_name,
     estimate_cost_usd,
@@ -70,9 +69,12 @@ class AssistantState(MessagesState):
     """State passed between nodes in the assistant workflow."""
 
     model_preference: str
+    automatic_model_switching: bool
     selected_model: str | None
     routing_reason: str | None
+    suggested_model: str | None
     fallback_used: bool
+    document_context: str
 
 
 def _message_text(content: object) -> str:
@@ -97,13 +99,24 @@ def _message_has_images(message: object) -> bool:
     )
 
 
+def _message_has_image_attachments(message: dict[str, object]) -> bool:
+    attachments = message.get("attachments")
+    return isinstance(attachments, list) and any(
+        isinstance(attachment, dict)
+        and isinstance(attachment.get("data_url"), str)
+        and attachment.get("content_type")
+        in {"image/png", "image/jpeg", "image/webp"}
+        for attachment in attachments
+    )
+
+
 def _to_graph_history(messages: list[dict[str, object]]):
     latest_image_index = next(
         (
             index
             for index in range(len(messages) - 1, -1, -1)
             if messages[index].get("role") == "user"
-            and messages[index].get("attachments")
+            and _message_has_image_attachments(messages[index])
         ),
         None,
     )
@@ -123,17 +136,22 @@ def _to_graph_history(messages: list[dict[str, object]]):
 
         if role == "user":
             if index == latest_image_index:
-                attachments = message.get("attachments", [])
-                if not isinstance(attachments, list) or len(attachments) > 3:
+                all_attachments = message.get("attachments", [])
+                if not isinstance(all_attachments, list):
+                    raise ValueError("The stored image attachments are invalid.")
+                attachments = [
+                    attachment
+                    for attachment in all_attachments
+                    if isinstance(attachment, dict)
+                    and attachment.get("content_type")
+                    in {"image/png", "image/jpeg", "image/webp"}
+                ]
+                if len(attachments) > 3:
                     raise ValueError("The stored image attachments are invalid.")
                 content_blocks: list[dict[str, object]] = []
                 if text.strip():
                     content_blocks.append({"type": "text", "text": text})
                 for attachment in attachments:
-                    if not isinstance(attachment, dict):
-                        raise ValueError(
-                            "The stored image attachment is invalid."
-                        )
                     data_url = attachment.get("data_url")
                     content_type = attachment.get("content_type")
                     if (
@@ -331,22 +349,37 @@ def build_graph(checkpointer=None, tools=None):
         )
         selected_model = state.get("selected_model")
         routing_reason = state.get("routing_reason")
+        suggested_model = state.get("suggested_model")
         if selected_model is None:
             has_images = any(_message_has_images(message) for message in messages)
-            model_selection = (
-                ModelSelection(
-                    model_id=ModelPreference.QWEN_VISION,
-                    reason="image attachment requires vision model",
-                )
-                if has_images
-                else route_model(
-                    latest_user_message,
-                    preference,
-                    tools_available=bool(tools),
-                )
+            model_selection = route_model(
+                latest_user_message,
+                preference,
+                tools_available=bool(tools),
+                has_images=has_images,
             )
             selected_model = model_selection.model_id.value
             routing_reason = model_selection.reason
+            suggested_model = (
+                model_selection.suggested_model.value
+                if model_selection.suggested_model is not None
+                else None
+            )
+
+        routing_event: dict[str, str] = {
+            "type": "routing",
+            "model": configured_model_name(
+                settings,
+                ModelPreference(selected_model),
+            ),
+            "reason": routing_reason,
+        }
+        if suggested_model is not None:
+            routing_event["suggested_model"] = configured_model_name(
+                settings,
+                ModelPreference(suggested_model),
+            )
+        get_stream_writer()(routing_event)
 
         logger.info(
             "Selected response category=%s temperature=%.2f",
@@ -368,7 +401,11 @@ def build_graph(checkpointer=None, tools=None):
             ),
         )
 
-        prompt_messages = [SystemMessage(content=SYSTEM_PROMPT), *messages]
+        document_context = state.get("document_context", "")
+        system_prompt = SYSTEM_PROMPT
+        if document_context:
+            system_prompt = f"{SYSTEM_PROMPT}\n\n{document_context}"
+        prompt_messages = [SystemMessage(content=system_prompt), *messages]
         fallback_used = state.get("fallback_used", False)
 
         async def invoke_model(model_id: ModelPreference):
@@ -450,6 +487,14 @@ def build_graph(checkpointer=None, tools=None):
                 active_model is not ModelPreference.GPT_OSS_20B
                 or fallback_used
                 or tool_already_executed
+                or not state.get("automatic_model_switching", True)
+                or ModelPreference(preference)
+                not in {
+                    ModelPreference.AUTO,
+                    ModelPreference.FAST,
+                    ModelPreference.STANDARD,
+                    ModelPreference.ADVANCED,
+                }
             ):
                 logger.error(
                     "Model attempt failed model=%s latency_ms=%.2f reason=%s",
@@ -459,7 +504,15 @@ def build_graph(checkpointer=None, tools=None):
                 )
                 raise
 
-            fallback_model = ModelPreference.GPT_OSS_120B
+            fallback_model = (
+                ModelPreference.GPT_OSS_120B
+                if active_model is ModelPreference.GPT_OSS_20B
+                else ModelPreference.GPT_OSS_20B
+            )
+            routing_reason = (
+                f"fallback to {fallback_model.value} after "
+                f"{active_model.value} failure"
+            )
             logger.warning(
                 "Model fallback from=%s to=%s latency_ms=%.2f reason=%s",
                 active_model.value,
@@ -468,6 +521,15 @@ def build_graph(checkpointer=None, tools=None):
                 type(exc).__name__,
             )
             get_stream_writer()({"type": "reset"})
+            selected_model = fallback_model.value
+            fallback_used = True
+            get_stream_writer()(
+                {
+                    "type": "routing",
+                    "model": configured_model_name(settings, fallback_model),
+                    "reason": routing_reason,
+                }
+            )
             fallback_started_at = time.perf_counter()
             try:
                 response = await invoke_model(fallback_model)
@@ -480,9 +542,6 @@ def build_graph(checkpointer=None, tools=None):
                     type(fallback_error).__name__,
                 )
                 raise
-            selected_model = fallback_model.value
-            routing_reason = "fallback after economical model failure"
-            fallback_used = True
 
         logger.info(
             "Model finish reason: %s",
@@ -504,6 +563,7 @@ def build_graph(checkpointer=None, tools=None):
             "messages": [response],
             "selected_model": selected_model,
             "routing_reason": routing_reason,
+            "suggested_model": suggested_model,
             "fallback_used": fallback_used,
         }
 
@@ -537,6 +597,8 @@ async def generate_graph_reply(
     graph,
     conversation_id: int,
     model_preference: str = ModelPreference.AUTO.value,
+    automatic_model_switching: bool = True,
+    document_context: str = "",
 ) -> str:
     """Generate a reply using the current database conversation history."""
 
@@ -555,9 +617,12 @@ async def generate_graph_reply(
         {
             "messages": Overwrite(history),
             "model_preference": model_preference,
+            "automatic_model_switching": automatic_model_switching,
             "selected_model": None,
             "routing_reason": None,
+            "suggested_model": None,
             "fallback_used": False,
+            "document_context": document_context,
         },
         config=config,
     )
@@ -575,6 +640,8 @@ async def stream_graph_reply(
     graph,
     conversation_id: int,
     model_preference: str = ModelPreference.AUTO.value,
+    automatic_model_switching: bool = True,
+    document_context: str = "",
 ):
     """Yield assistant text chunks while preserving LangGraph tool execution."""
     config = {
@@ -593,9 +660,12 @@ async def stream_graph_reply(
         {
             "messages": Overwrite(history),
             "model_preference": model_preference,
+            "automatic_model_switching": automatic_model_switching,
             "selected_model": None,
             "routing_reason": None,
+            "suggested_model": None,
             "fallback_used": False,
+            "document_context": document_context,
         },
         config=config,
         stream_mode=["messages", "updates", "custom"],
@@ -623,6 +693,11 @@ async def stream_graph_reply(
         elif event.get("type") == "custom":
             if event.get("data") == {"type": "reset"}:
                 yield {"type": "reset"}
+            elif (
+                isinstance(event.get("data"), dict)
+                and event["data"].get("type") == "routing"
+            ):
+                yield event["data"]
         elif event.get("type") == "updates":
             for node_name, update in event["data"].items():
                 if not isinstance(update, dict):
